@@ -28,6 +28,10 @@ class MemosPrefs(context: Context) {
         get() = prefs.getString(KEY_TAGS, "#X") ?: "#X"
         set(value) = prefs.edit().putString(KEY_TAGS, value.trim()).apply()
 
+    var autoExpandXPost: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_EXPAND_X, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_EXPAND_X, value).apply()
+
     var cachedEndpoint: String
         get() = prefs.getString(KEY_CACHED_ENDPOINT, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CACHED_ENDPOINT, value).apply()
@@ -51,5 +55,6 @@ class MemosPrefs(context: Context) {
         private const val KEY_TAGS = "default_tags"
         private const val KEY_CACHED_ENDPOINT = "cached_endpoint"
         private const val KEY_API_PROFILE = "api_profile"
+        private const val KEY_AUTO_EXPAND_X = "auto_expand_x_post"
     }
 }

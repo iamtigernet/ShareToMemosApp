@@ -127,9 +127,12 @@ object MemosClient {
                 val tweetUrl = "https://x.com/$user/status/$statusId"
                 if (text.isNotBlank()) {
                     buildString {
-                        if (author.isNotBlank()) append("**$author** (@$handle)\n\n")
                         append(text)
-                        append("\n\n$tweetUrl")
+                        append("\n\n")
+                        if (author.isNotBlank()) {
+                            append("**$author** (@$handle)\n")
+                        }
+                        append(tweetUrl)
                     }
                 } else null
             } else null

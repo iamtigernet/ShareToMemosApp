@@ -24,6 +24,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -32,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -60,6 +62,7 @@ fun MainConfigScreen(prefs: MemosPrefs) {
     var defaultTags by remember { mutableStateOf(prefs.defaultTags) }
     var visibility by remember { mutableStateOf(prefs.defaultVisibility) }
     var apiProfile by remember { mutableStateOf(prefs.apiProfile) }
+    var autoExpandXPost by remember { mutableStateOf(prefs.autoExpandXPost) }
     var quickNote by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
 
@@ -72,6 +75,7 @@ fun MainConfigScreen(prefs: MemosPrefs) {
         prefs.defaultTags = defaultTags
         prefs.defaultVisibility = visibility
         prefs.apiProfile = apiProfile
+        prefs.autoExpandXPost = autoExpandXPost
     }
 
     Scaffold(
@@ -122,6 +126,32 @@ fun MainConfigScreen(prefs: MemosPrefs) {
                         label = { Text(label) }
                     )
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        "默认自动抓取 X 推文全文",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "从 X 分享链接时自动拉取完整正文并排版",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+                Switch(
+                    checked = autoExpandXPost,
+                    onCheckedChange = {
+                        autoExpandXPost = it
+                        prefs.autoExpandXPost = it
+                    }
+                )
             }
 
             Text("API 兼容模式", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)

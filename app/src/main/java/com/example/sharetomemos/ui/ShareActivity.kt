@@ -29,6 +29,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,6 +78,7 @@ class ShareActivity : ComponentActivity() {
                 ShareDialogOverlay(
                     initialContent = initialContent,
                     hasXLink = hasXLink,
+                    autoExpandX = prefs.autoExpandXPost,
                     defaultTags = prefs.defaultTags,
                     onExpandX = { current ->
                         MemosClient.tryExpandXPost(current)
@@ -100,6 +102,7 @@ class ShareActivity : ComponentActivity() {
 private fun ShareDialogOverlay(
     initialContent: String,
     hasXLink: Boolean,
+    autoExpandX: Boolean,
     defaultTags: String,
     onExpandX: suspend (String) -> String?,
     onSend: suspend (String) -> String,
@@ -110,6 +113,21 @@ private fun ShareDialogOverlay(
     var expanding by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        if (hasXLink && autoExpandX) {
+            expanding = true
+            errorMsg = null
+            val expanded = onExpandX(content)
+            expanding = false
+            if (expanded != null) {
+                val tags = defaultTags.trim()
+                content = if (tags.isNotEmpty()) "$expanded\n\n$tags" else expanded
+            } else {
+                errorMsg = "未能自动抓取推文全文，可直接发送原链接或点击重试"
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
