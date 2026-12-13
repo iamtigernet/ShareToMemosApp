@@ -23,6 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -42,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.sharetomemos.data.MemosPrefs
 import com.example.sharetomemos.network.MemosClient
+import com.example.sharetomemos.network.XPostResult
 import kotlinx.coroutines.launch
 
 class ShareActivity : ComponentActivity() {
@@ -79,12 +81,17 @@ class ShareActivity : ComponentActivity() {
                     initialContent = initialContent,
                     hasXLink = hasXLink,
                     autoExpandX = prefs.autoExpandXPost,
+                    defaultAttachImages = prefs.autoAttachXImages,
                     defaultTags = prefs.defaultTags,
                     onExpandX = { current ->
-                        MemosClient.tryExpandXPost(current)
+                        MemosClient.tryExpandXPost(current, translateToZh = prefs.autoTranslateXPost)
                     },
-                    onSend = { content ->
-                        val res = MemosClient.createMemo(prefs, content)
+                    onSend = { content, imageUrls ->
+                        val res = MemosClient.createMemo(
+                            prefs = prefs,
+                            content = content,
+                            imageUrls = imageUrls
+                        )
                         if (res.success) {
                             Toast.makeText(this, res.message, Toast.LENGTH_SHORT).show()
                             finish()
@@ -103,29 +110,37 @@ private fun ShareDialogOverlay(
     initialContent: String,
     hasXLink: Boolean,
     autoExpandX: Boolean,
+    defaultAttachImages: Boolean,
     defaultTags: String,
-    onExpandX: suspend (String) -> String?,
-    onSend: suspend (String) -> String,
+    onExpandX: suspend (String) -> XPostResult?,
+    onSend: suspend (String, List<String>) -> String,
     onCancel: () -> Unit
 ) {
     var content by remember { mutableStateOf(initialContent) }
+    var imageUrls by remember { mutableStateOf<List<String>>(emptyList()) }
+    var attachImages by remember { mutableStateOf(defaultAttachImages) }
     var sending by remember { mutableStateOf(false) }
     var expanding by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
+    suspend fun runExpand() {
+        expanding = true
+        errorMsg = null
+        val result = onExpandX(content)
+        expanding = false
+        if (result != null) {
+            val tags = defaultTags.trim()
+            content = if (tags.isNotEmpty()) "${result.formattedText}\n\n$tags" else result.formattedText
+            imageUrls = result.imageUrls
+        } else {
+            errorMsg = "未能抓取推文全文，可直接发送原链接或重试"
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (hasXLink && autoExpandX) {
-            expanding = true
-            errorMsg = null
-            val expanded = onExpandX(content)
-            expanding = false
-            if (expanded != null) {
-                val tags = defaultTags.trim()
-                content = if (tags.isNotEmpty()) "$expanded\n\n$tags" else expanded
-            } else {
-                errorMsg = "未能自动抓取推文全文，可直接发送原链接或点击重试"
-            }
+            runExpand()
         }
     }
 
@@ -169,20 +184,7 @@ private fun ShareDialogOverlay(
                     if (hasXLink) {
                         TextButton(
                             enabled = !expanding && !sending,
-                            onClick = {
-                                expanding = true
-                                errorMsg = null
-                                scope.launch {
-                                    val expanded = onExpandX(content)
-                                    expanding = false
-                                    if (expanded != null) {
-                                        val tags = defaultTags.trim()
-                                        content = if (tags.isNotEmpty()) "$expanded\n\n$tags" else expanded
-                                    } else {
-                                        errorMsg = "未能抓取推文全文，可直接发送原链接"
-                                    }
-                                }
-                            }
+                            onClick = { scope.launch { runExpand() } }
                         ) {
                             Text(if (expanding) "抓取中..." else "抓取推文全文")
                         }
@@ -196,6 +198,19 @@ private fun ShareDialogOverlay(
                     maxLines = 8,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                if (imageUrls.isNotEmpty()) {
+                    FilterChip(
+                        selected = attachImages,
+                        onClick = { if (!sending) attachImages = !attachImages },
+                        label = {
+                            Text(
+                                if (attachImages) "附带 ${imageUrls.size} 张推文图片作为附件"
+                                else "已检测到 ${imageUrls.size} 张图片（点击附带）"
+                            )
+                        }
+                    )
+                }
 
                 errorMsg?.let {
                     Text(
@@ -219,7 +234,8 @@ private fun ShareDialogOverlay(
                             sending = true
                             errorMsg = null
                             scope.launch {
-                                val msg = onSend(content.trim())
+                                val urlsToUpload = if (attachImages) imageUrls else emptyList()
+                                val msg = onSend(content.trim(), urlsToUpload)
                                 sending = false
                                 errorMsg = msg
                             }

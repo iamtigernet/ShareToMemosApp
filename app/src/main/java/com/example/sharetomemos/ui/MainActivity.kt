@@ -63,6 +63,8 @@ fun MainConfigScreen(prefs: MemosPrefs) {
     var visibility by remember { mutableStateOf(prefs.defaultVisibility) }
     var apiProfile by remember { mutableStateOf(prefs.apiProfile) }
     var autoExpandXPost by remember { mutableStateOf(prefs.autoExpandXPost) }
+    var autoTranslateXPost by remember { mutableStateOf(prefs.autoTranslateXPost) }
+    var autoAttachXImages by remember { mutableStateOf(prefs.autoAttachXImages) }
     var quickNote by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
 
@@ -76,6 +78,8 @@ fun MainConfigScreen(prefs: MemosPrefs) {
         prefs.defaultVisibility = visibility
         prefs.apiProfile = apiProfile
         prefs.autoExpandXPost = autoExpandXPost
+        prefs.autoTranslateXPost = autoTranslateXPost
+        prefs.autoAttachXImages = autoAttachXImages
     }
 
     Scaffold(
@@ -128,31 +132,35 @@ fun MainConfigScreen(prefs: MemosPrefs) {
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        "默认自动抓取 X 推文全文",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        "从 X 分享链接时自动拉取完整正文并排版",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary
-                    )
+            SettingSwitchRow(
+                title = "默认自动抓取 X 推文全文",
+                subtitle = "从 X 分享链接时自动拉取完整正文并排版",
+                checked = autoExpandXPost,
+                onCheckedChange = {
+                    autoExpandXPost = it
+                    prefs.autoExpandXPost = it
                 }
-                Switch(
-                    checked = autoExpandXPost,
-                    onCheckedChange = {
-                        autoExpandXPost = it
-                        prefs.autoExpandXPost = it
-                    }
-                )
-            }
+            )
+
+            SettingSwitchRow(
+                title = "外文推文自动翻译为中文",
+                subtitle = "抓取时优先获取中文翻译结果（无翻译时保留原文）",
+                checked = autoTranslateXPost,
+                onCheckedChange = {
+                    autoTranslateXPost = it
+                    prefs.autoTranslateXPost = it
+                }
+            )
+
+            SettingSwitchRow(
+                title = "默认附带推文图片为附件",
+                subtitle = "检测到推文配图时，发送时自动上传至 Memos 附件",
+                checked = autoAttachXImages,
+                onCheckedChange = {
+                    autoAttachXImages = it
+                    prefs.autoAttachXImages = it
+                }
+            )
 
             Text("API 兼容模式", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -229,5 +237,36 @@ fun MainConfigScreen(prefs: MemosPrefs) {
             )
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
     }
 }

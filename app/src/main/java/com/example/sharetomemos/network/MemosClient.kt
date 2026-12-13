@@ -1,11 +1,15 @@
 package com.example.sharetomemos.network
 
+import android.util.Base64
 import com.example.sharetomemos.data.MemosApiProfile
 import com.example.sharetomemos.data.MemosPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -17,12 +21,24 @@ data class MemosResult(
     val usedEndpoint: String? = null
 )
 
+data class XPostResult(
+    val formattedText: String,
+    val imageUrls: List<String>
+)
+
+private data class UploadedMedia(
+    val name: String? = null,
+    val legacyId: Long? = null,
+    val isAttachmentApi: Boolean = true
+)
+
 object MemosClient {
 
     suspend fun createMemo(
         prefs: MemosPrefs,
         content: String,
-        visibility: String = prefs.defaultVisibility
+        visibility: String = prefs.defaultVisibility,
+        imageUrls: List<String> = emptyList()
     ): MemosResult = withContext(Dispatchers.IO) {
         val baseUrl = prefs.serverUrl.trim().trimEnd('/')
         val token = prefs.accessToken.trim()
@@ -38,24 +54,45 @@ object MemosClient {
         var lastError = "未知错误"
 
         for (endpoint in candidates) {
-            val bodyJson = buildRequestBody(endpoint, content, visibility)
+            val uploaded = if (imageUrls.isNotEmpty()) {
+                uploadImagesForEndpoint(baseUrl, token, endpoint, imageUrls)
+            } else {
+                emptyList()
+            }
 
-            val attempt = postJson("$baseUrl$endpoint", token, bodyJson, useBearer = true)
+            val bodyJson = buildRequestBody(endpoint, content, visibility, uploaded)
+            val attempt = sendJson("POST", "$baseUrl$endpoint", token, bodyJson, useBearer = true)
+
             if (attempt.first in 200..299) {
                 if (prefs.apiProfile == MemosApiProfile.AUTO) {
                     prefs.cachedEndpoint = endpoint
                 }
-                return@withContext MemosResult(true, "已保存到 Memos ($endpoint)", endpoint)
+                val attachNote = if (uploaded.isNotEmpty()) {
+                    linkAttachmentsIfNeeded(baseUrl, token, endpoint, attempt.second, uploaded)
+                    "（含 ${uploaded.size} 张图片附件）"
+                } else if (imageUrls.isNotEmpty()) {
+                    "（图片附件上传失败，仅保存文字）"
+                } else {
+                    ""
+                }
+                return@withContext MemosResult(true, "已保存到 Memos$attachNote", endpoint)
             }
 
             if (endpoint == "/api/v1/memo" && attempt.first in listOf(401, 403)) {
                 val encodedToken = URLEncoder.encode(token, "UTF-8")
-                val openIdAttempt = postJson("$baseUrl$endpoint?openId=$encodedToken", token, bodyJson, useBearer = false)
+                val openIdAttempt = sendJson(
+                    "POST",
+                    "$baseUrl$endpoint?openId=$encodedToken",
+                    token,
+                    bodyJson,
+                    useBearer = false
+                )
                 if (openIdAttempt.first in 200..299) {
                     if (prefs.apiProfile == MemosApiProfile.AUTO) {
                         prefs.cachedEndpoint = endpoint
                     }
-                    return@withContext MemosResult(true, "已保存到 Memos (openId 模式)", endpoint)
+                    val attachNote = if (uploaded.isNotEmpty()) "（含 ${uploaded.size} 张图片附件）" else ""
+                    return@withContext MemosResult(true, "已保存到 Memos$attachNote", endpoint)
                 }
             }
 
@@ -104,39 +141,207 @@ object MemosClient {
         MemosResult(false, "探测失败：$lastError")
     }
 
-    suspend fun tryExpandXPost(rawText: String): String? = withContext(Dispatchers.IO) {
+    suspend fun tryExpandXPost(rawText: String, translateToZh: Boolean = true): XPostResult? = withContext(Dispatchers.IO) {
         val regex = Regex("https?://(?:x\\.com|twitter\\.com)/([A-Za-z0-9_]+)/status/(\\d+)")
         val match = regex.find(rawText) ?: return@withContext null
         val user = match.groupValues[1]
         val statusId = match.groupValues[2]
-        val apiUrl = "https://api.fxtwitter.com/$user/status/$statusId"
+        val langSuffix = if (translateToZh) "/zh" else ""
+        val apiUrl = "https://api.fxtwitter.com/$user/status/$statusId$langSuffix"
 
         runCatching {
             val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 6_000
-                readTimeout = 6_000
-                setRequestProperty("User-Agent", "ShareToMemos/1.0")
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "ShareToMemos/1.5")
             }
             if (conn.responseCode in 200..299) {
                 val body = conn.inputStream.bufferedReader().use(BufferedReader::readText)
                 val tweet = JSONObject(body).optJSONObject("tweet") ?: return@runCatching null
                 val author = tweet.optJSONObject("author")?.optString("name").orEmpty()
                 val handle = tweet.optJSONObject("author")?.optString("screen_name").orEmpty()
-                val text = tweet.optString("text").orEmpty()
+                val translated = tweet.optJSONObject("translation")?.optString("text").orEmpty()
+                val original = tweet.optString("text").orEmpty()
+                val text = if (translateToZh && translated.isNotBlank()) translated else original
                 val tweetUrl = "https://x.com/$user/status/$statusId"
-                if (text.isNotBlank()) {
-                    buildString {
-                        append(text)
-                        append("\n\n")
+
+                val imageUrls = extractImageUrls(tweet)
+                if (text.isNotBlank() || imageUrls.isNotEmpty()) {
+                    val formatted = buildString {
+                        if (text.isNotBlank()) {
+                            append(text)
+                            append("\n\n")
+                        }
                         if (author.isNotBlank()) {
                             append("**$author** (@$handle)\n")
                         }
                         append(tweetUrl)
                     }
+                    XPostResult(formatted, imageUrls)
                 } else null
             } else null
         }.getOrNull()
+    }
+
+    private fun extractImageUrls(tweet: JSONObject): List<String> {
+        val media = tweet.optJSONObject("media") ?: return emptyList()
+        val urls = mutableListOf<String>()
+        val photos = media.optJSONArray("photos")
+        if (photos != null) {
+            for (i in 0 until photos.length()) {
+                val url = photos.optJSONObject(i)?.optString("url").orEmpty()
+                if (url.isNotBlank()) urls.add(url)
+            }
+        }
+        if (urls.isEmpty()) {
+            val all = media.optJSONArray("all")
+            if (all != null) {
+                for (i in 0 until all.length()) {
+                    val item = all.optJSONObject(i) ?: continue
+                    if (item.optString("type") == "photo") {
+                        val url = item.optString("url")
+                        if (url.isNotBlank()) urls.add(url)
+                    }
+                }
+            }
+        }
+        return urls.distinct().take(4)
+    }
+
+    private fun uploadImagesForEndpoint(
+        baseUrl: String,
+        token: String,
+        endpoint: String,
+        imageUrls: List<String>
+    ): List<UploadedMedia> {
+        val results = mutableListOf<UploadedMedia>()
+        imageUrls.forEachIndexed { index, url ->
+            val downloaded = downloadBytes(url) ?: return@forEachIndexed
+            val (bytes, mimeType) = downloaded
+            val ext = if (mimeType.contains("png")) "png" else "jpg"
+            val filename = "x_image_${index + 1}.$ext"
+
+            val uploaded = when (endpoint) {
+                "/api/memos" -> uploadJsonAttachment("$baseUrl/api/attachments", token, filename, mimeType, bytes, isAttachmentApi = true)
+                "/api/v1/memos" -> {
+                    uploadJsonAttachment("$baseUrl/api/v1/attachments", token, filename, mimeType, bytes, isAttachmentApi = true)
+                        ?: uploadJsonAttachment("$baseUrl/api/v1/resources", token, filename, mimeType, bytes, isAttachmentApi = false)
+                }
+                else -> uploadLegacyResourceBlob("$baseUrl/api/v1/resource/blob", token, filename, mimeType, bytes)
+            }
+            if (uploaded != null) {
+                results.add(uploaded)
+            }
+        }
+        return results
+    }
+
+    private fun downloadBytes(urlStr: String): Pair<ByteArray, String>? {
+        return runCatching {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                setRequestProperty("User-Agent", "ShareToMemos/1.5")
+            }
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val mime = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifEmpty { "image/jpeg" }
+            val buffer = ByteArrayOutputStream()
+            val tmp = ByteArray(8192)
+            var total = 0
+            conn.inputStream.use { input ->
+                while (true) {
+                    val read = input.read(tmp)
+                    if (read == -1) break
+                    total += read
+                    if (total > 10 * 1024 * 1024) return@runCatching null
+                    buffer.write(tmp, 0, read)
+                }
+            }
+            buffer.toByteArray() to mime
+        }.getOrNull()
+    }
+
+    private fun uploadJsonAttachment(
+        urlStr: String,
+        token: String,
+        filename: String,
+        mimeType: String,
+        bytes: ByteArray,
+        isAttachmentApi: Boolean
+    ): UploadedMedia? {
+        val payload = JSONObject().apply {
+            put("filename", filename)
+            put("type", mimeType)
+            put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
+        }.toString()
+        val res = sendJson("POST", urlStr, token, payload, useBearer = true)
+        if (res.first !in 200..299) return null
+        val json = runCatching { JSONObject(res.second) }.getOrNull() ?: return null
+        val name = json.optString("name").takeIf { it.isNotBlank() }
+        return if (name != null) UploadedMedia(name = name, isAttachmentApi = isAttachmentApi) else null
+    }
+
+    private fun uploadLegacyResourceBlob(
+        urlStr: String,
+        token: String,
+        filename: String,
+        mimeType: String,
+        bytes: ByteArray
+    ): UploadedMedia? {
+        val boundary = "----ShareToMemosBoundary${System.currentTimeMillis()}"
+        return runCatching {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            }
+            DataOutputStream(conn.outputStream).use { out ->
+                out.writeBytes("--$boundary\r\n")
+                out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\n")
+                out.writeBytes("Content-Type: $mimeType\r\n\r\n")
+                out.write(bytes)
+                out.writeBytes("\r\n--$boundary--\r\n")
+                out.flush()
+            }
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val body = conn.inputStream.bufferedReader().use(BufferedReader::readText)
+            val id = JSONObject(body).optLong("id", -1L)
+            if (id > 0) UploadedMedia(legacyId = id, isAttachmentApi = false) else null
+        }.getOrNull()
+    }
+
+    private fun linkAttachmentsIfNeeded(
+        baseUrl: String,
+        token: String,
+        endpoint: String,
+        createRespBody: String,
+        uploaded: List<UploadedMedia>
+    ) {
+        if (endpoint == "/api/v1/memo") return
+        val memoJson = runCatching { JSONObject(createRespBody) }.getOrNull() ?: return
+        val memoName = memoJson.optString("name").takeIf { it.isNotBlank() } ?: return
+        val existingAttachments = memoJson.optJSONArray("attachments")
+        val existingResources = memoJson.optJSONArray("resources")
+        if ((existingAttachments != null && existingAttachments.length() > 0) ||
+            (existingResources != null && existingResources.length() > 0)
+        ) {
+            return
+        }
+
+        val usesAttachment = uploaded.first().isAttachmentApi
+        val apiPrefix = if (endpoint == "/api/memos") "/api" else "/api/v1"
+        val subPath = if (usesAttachment) "attachments" else "resources"
+        val arr = JSONArray()
+        uploaded.forEach { item ->
+            item.name?.let { arr.put(JSONObject().put("name", it)) }
+        }
+        val body = JSONObject().put(subPath, arr).toString()
+        sendJson("PATCH", "$baseUrl$apiPrefix/$memoName/$subPath", token, body, useBearer = true)
     }
 
     private fun buildEndpointOrder(prefs: MemosPrefs): List<String> {
@@ -152,17 +357,36 @@ object MemosClient {
         return all
     }
 
-    private fun buildRequestBody(endpoint: String, content: String, visibility: String): String {
+    private fun buildRequestBody(
+        endpoint: String,
+        content: String,
+        visibility: String,
+        uploaded: List<UploadedMedia>
+    ): String {
         val json = JSONObject()
         json.put("content", content)
         json.put("visibility", visibility)
         if (endpoint == "/api/memos") {
             json.put("state", "NORMAL")
         }
+        if (uploaded.isNotEmpty()) {
+            if (endpoint == "/api/v1/memo") {
+                val ids = JSONArray()
+                uploaded.forEach { it.legacyId?.let(ids::put) }
+                if (ids.length() > 0) json.put("resourceIdList", ids)
+            } else {
+                val usesAttachment = uploaded.first().isAttachmentApi
+                val key = if (usesAttachment) "attachments" else "resources"
+                val arr = JSONArray()
+                uploaded.forEach { it.name?.let { n -> arr.put(JSONObject().put("name", n)) } }
+                if (arr.length() > 0) json.put(key, arr)
+            }
+        }
         return json.toString()
     }
 
-    private fun postJson(
+    private fun sendJson(
+        method: String,
         urlStr: String,
         token: String,
         jsonBody: String,
@@ -170,9 +394,9 @@ object MemosClient {
     ): Pair<Int, String> {
         return try {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 10_000
-                readTimeout = 10_000
+                requestMethod = method
+                connectTimeout = 15_000
+                readTimeout = 20_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 if (useBearer) {
@@ -182,7 +406,7 @@ object MemosClient {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(jsonBody) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty().take(200)
+            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty().take(4096)
             code to text
         } catch (e: Exception) {
             -1 to (e.localizedMessage ?: "网络请求失败")
