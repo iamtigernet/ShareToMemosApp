@@ -157,7 +157,8 @@ object MemosClient {
     suspend fun tryExpandXPost(
         rawText: String,
         translateToZh: Boolean = true,
-        unrollThread: Boolean = true
+        unrollThread: Boolean = true,
+        maxImages: Int = 4
     ): XPostResult? = withContext(Dispatchers.IO) {
         val regex = Regex("https?://(?:x\\.com|twitter\\.com)/([A-Za-z0-9_]+)/status/(\\d+)")
         val match = regex.find(rawText) ?: return@withContext null
@@ -172,7 +173,7 @@ object MemosClient {
                 val authorName = first.authorName
                 val authorHandle = first.authorHandle.ifBlank { user }
                 val rootUrl = first.url.ifBlank { fallbackUrl }
-                val allImages = threadPosts.flatMap { it.imageUrls }.distinct().take(8)
+                val allImages = threadPosts.flatMap { it.imageUrls }.distinct().take(maxImages.coerceIn(1, 30))
                 val mergedBody = threadPosts.map { it.text }.filter { it.isNotBlank() }.joinToString("\n\n")
 
                 if (mergedBody.isNotBlank() || allImages.isNotEmpty()) {
@@ -209,7 +210,7 @@ object MemosClient {
                 }
                 append(single.url.ifBlank { fallbackUrl })
             }
-            XPostResult(formatted, single.imageUrls, 1)
+            XPostResult(formatted, single.imageUrls.take(maxImages.coerceIn(1, 30)), 1)
         } else null
     }
 
@@ -386,7 +387,7 @@ object MemosClient {
                 }
             }
         }
-        return urls.distinct().take(4)
+        return urls.distinct()
     }
 
     private fun uploadImagesForEndpoint(

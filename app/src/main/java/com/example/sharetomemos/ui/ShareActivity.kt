@@ -90,7 +90,8 @@ class ShareActivity : ComponentActivity() {
                         MemosClient.tryExpandXPost(
                             rawText = current,
                             translateToZh = prefs.autoTranslateXPost,
-                            unrollThread = prefs.autoUnrollXThread
+                            unrollThread = prefs.autoUnrollXThread,
+                            maxImages = prefs.maxAttachImages
                         )
                     },
                     onSend = { content, imageUrls ->

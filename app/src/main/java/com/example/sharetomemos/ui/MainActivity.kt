@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -36,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.sharetomemos.data.MemosApiProfile
 import com.example.sharetomemos.data.MemosPrefs
@@ -66,6 +68,7 @@ fun MainConfigScreen(prefs: MemosPrefs) {
     var autoUnrollXThread by remember { mutableStateOf(prefs.autoUnrollXThread) }
     var autoTranslateXPost by remember { mutableStateOf(prefs.autoTranslateXPost) }
     var autoAttachXImages by remember { mutableStateOf(prefs.autoAttachXImages) }
+    var maxAttachImagesText by remember { mutableStateOf(prefs.maxAttachImages.toString()) }
     var quickNote by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
 
@@ -82,6 +85,7 @@ fun MainConfigScreen(prefs: MemosPrefs) {
         prefs.autoUnrollXThread = autoUnrollXThread
         prefs.autoTranslateXPost = autoTranslateXPost
         prefs.autoAttachXImages = autoAttachXImages
+        prefs.maxAttachImages = maxAttachImagesText.toIntOrNull()?.coerceIn(1, 30) ?: 4
     }
 
     Scaffold(
@@ -173,6 +177,33 @@ fun MainConfigScreen(prefs: MemosPrefs) {
                     prefs.autoAttachXImages = it
                 }
             )
+
+            if (autoAttachXImages) {
+                OutlinedTextField(
+                    value = maxAttachImagesText,
+                    onValueChange = { input ->
+                        val digits = input.filter { it.isDigit() }.take(2)
+                        maxAttachImagesText = digits
+                        digits.toIntOrNull()?.let { prefs.maxAttachImages = it }
+                    },
+                    label = { Text("最多提取配图张数（1 ~ 30，默认 4 张）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(2 to "2 张", 4 to "4 张 (推荐)", 8 to "8 张", 12 to "12 张", 20 to "20 张").forEach { (count, label) ->
+                        FilterChip(
+                            selected = maxAttachImagesText.toIntOrNull() == count,
+                            onClick = {
+                                maxAttachImagesText = count.toString()
+                                prefs.maxAttachImages = count
+                            },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
 
             Text("API 兼容模式", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
