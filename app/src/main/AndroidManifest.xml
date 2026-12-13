@@ -24,6 +24,8 @@
 
         <activity
             android:name=".ui.ShareActivity"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
             android:exported="true"
             android:label="@string/share_label"
             android:theme="@style/Theme.ShareToMemos.Dialog"
