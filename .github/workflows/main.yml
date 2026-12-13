@@ -1,0 +1,60 @@
+name: Build ShareToMemos APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      drive_file_id:
+        description: '可选：填入新版 Google Drive 文件 ID 更新代码（留空则直接编译）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Update project from Google Drive
+        run: |
+          FILE_ID="${{ inputs.drive_file_id }}"
+          if [ -z "$FILE_ID" ] && [ ! -f "app/build.gradle.kts" ]; then
+            FILE_ID="1dCqVu1_E8Rk2DnERpvIQ8YTr7qx0zfKD"
+          fi
+          if [ -n "$FILE_ID" ]; then
+            curl -fsSL "https://drive.google.com/uc?export=download&id=$FILE_ID" -o app.zip
+            unzip -o app.zip
+            cp -r ShareToMemosApp/app ShareToMemosApp/build.gradle.kts ShareToMemosApp/settings.gradle.kts ShareToMemosApp/gradle.properties ShareToMemosApp/README.md .
+            rm -rf ShareToMemosApp app.zip
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git diff --cached --quiet || git commit -m "Update ShareToMemosApp from Google Drive"
+            git push
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShareToMemos-v1.0-apk
+          path: app/build/outputs/apk/debug/*.apk
