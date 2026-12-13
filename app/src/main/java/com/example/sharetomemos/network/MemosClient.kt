@@ -191,7 +191,13 @@ object MemosClient {
             }
         }
 
-        val single = fetchSingleTweet(user, statusId, translateToZh) ?: return@withContext null
+        var single = fetchSingleTweet(user, statusId, translateToZh) ?: return@withContext null
+        if (translateToZh && single.text.isNotBlank() && !isMostlyChinese(single.text)) {
+            val fallback = translateViaGoogle(single.text)
+            if (!fallback.isNullOrBlank()) {
+                single = single.copy(text = fallback)
+            }
+        }
         if (single.text.isNotBlank() || single.imageUrls.isNotEmpty()) {
             val formatted = buildString {
                 if (single.text.isNotBlank()) {
@@ -237,13 +243,19 @@ object MemosClient {
         if (translateToZh) {
             val translatedList = parsed.map { post ->
                 async {
-                    if (post.id.isNotBlank() && post.text.isNotBlank() && !isMostlyChinese(post.text)) {
-                        val zh = fetchSingleTweet(post.authorHandle.ifBlank { fallbackUser }, post.id, true)
-                        if (zh != null && zh.text.isNotBlank()) {
-                            post.copy(text = zh.text)
-                        } else {
-                            post
+                    if (post.text.isNotBlank() && !isMostlyChinese(post.text)) {
+                        val handle = post.authorHandle.ifBlank { fallbackUser }
+                        var candidate = if (post.id.isNotBlank()) {
+                            fetchSingleTweet(handle, post.id, true)?.text
+                                ?: fetchSingleTweet(handle, post.id, true)?.text
+                        } else null
+                        if (candidate.isNullOrBlank() || !isMostlyChinese(candidate)) {
+                            val fallback = translateViaGoogle(post.text)
+                            if (!fallback.isNullOrBlank()) {
+                                candidate = fallback
+                            }
                         }
+                        if (!candidate.isNullOrBlank()) post.copy(text = candidate) else post
                     } else {
                         post
                     }
@@ -318,6 +330,22 @@ object MemosClient {
     private fun isMostlyChinese(text: String): Boolean {
         val cjkCount = text.count { it in '\u4E00'..'\u9FFF' }
         return cjkCount >= 6 && cjkCount * 3 >= text.length
+    }
+
+    private fun translateViaGoogle(text: String): String? {
+        return runCatching {
+            val encoded = URLEncoder.encode(text, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=$encoded"
+            val body = getJsonWithUa(url) ?: return@runCatching null
+            val root = JSONArray(body)
+            val sentences = root.optJSONArray(0) ?: return@runCatching null
+            val sb = StringBuilder()
+            for (i in 0 until sentences.length()) {
+                val part = sentences.optJSONArray(i)?.optString(0).orEmpty()
+                sb.append(part)
+            }
+            sb.toString().takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     private fun getJsonWithUa(apiUrl: String): String? {
