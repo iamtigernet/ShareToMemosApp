@@ -11,6 +11,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +34,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -84,7 +87,11 @@ class ShareActivity : ComponentActivity() {
                     defaultAttachImages = prefs.autoAttachXImages,
                     defaultTags = prefs.defaultTags,
                     onExpandX = { current ->
-                        MemosClient.tryExpandXPost(current, translateToZh = prefs.autoTranslateXPost)
+                        MemosClient.tryExpandXPost(
+                            rawText = current,
+                            translateToZh = prefs.autoTranslateXPost,
+                            unrollThread = prefs.autoUnrollXThread
+                        )
                     },
                     onSend = { content, imageUrls ->
                         val res = MemosClient.createMemo(
@@ -105,6 +112,7 @@ class ShareActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ShareDialogOverlay(
     initialContent: String,
@@ -118,6 +126,7 @@ private fun ShareDialogOverlay(
 ) {
     var content by remember { mutableStateOf(initialContent) }
     var imageUrls by remember { mutableStateOf<List<String>>(emptyList()) }
+    var threadCount by remember { mutableIntStateOf(1) }
     var attachImages by remember { mutableStateOf(defaultAttachImages) }
     var sending by remember { mutableStateOf(false) }
     var expanding by remember { mutableStateOf(false) }
@@ -133,6 +142,7 @@ private fun ShareDialogOverlay(
             val tags = defaultTags.trim()
             content = if (tags.isNotEmpty()) "${result.formattedText}\n\n$tags" else result.formattedText
             imageUrls = result.imageUrls
+            threadCount = result.threadCount
         } else {
             errorMsg = "未能抓取推文全文，可直接发送原链接或重试"
         }
@@ -177,7 +187,7 @@ private fun ShareDialogOverlay(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "发送到 Memos",
+                        text = if (threadCount > 1) "发送到 Memos（已合并 $threadCount 条连载）" else "发送到 Memos",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -195,21 +205,23 @@ private fun ShareDialogOverlay(
                     value = content,
                     onValueChange = { content = it },
                     minLines = 4,
-                    maxLines = 8,
+                    maxLines = 10,
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 if (imageUrls.isNotEmpty()) {
-                    FilterChip(
-                        selected = attachImages,
-                        onClick = { if (!sending) attachImages = !attachImages },
-                        label = {
-                            Text(
-                                if (attachImages) "附带 ${imageUrls.size} 张推文图片作为附件"
-                                else "已检测到 ${imageUrls.size} 张图片（点击附带）"
-                            )
-                        }
-                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = attachImages,
+                            onClick = { if (!sending) attachImages = !attachImages },
+                            label = {
+                                Text(
+                                    if (attachImages) "附带 ${imageUrls.size} 张推文图片作为附件"
+                                    else "已检测到 ${imageUrls.size} 张图片（点击附带）"
+                                )
+                            }
+                        )
+                    }
                 }
 
                 errorMsg?.let {

@@ -4,6 +4,9 @@ import android.util.Base64
 import com.example.sharetomemos.data.MemosApiProfile
 import com.example.sharetomemos.data.MemosPrefs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -23,13 +26,23 @@ data class MemosResult(
 
 data class XPostResult(
     val formattedText: String,
-    val imageUrls: List<String>
+    val imageUrls: List<String>,
+    val threadCount: Int = 1
 )
 
 private data class UploadedMedia(
     val name: String? = null,
     val legacyId: Long? = null,
     val isAttachmentApi: Boolean = true
+)
+
+private data class ParsedTweet(
+    val id: String,
+    val text: String,
+    val authorName: String,
+    val authorHandle: String,
+    val url: String,
+    val imageUrls: List<String>
 )
 
 object MemosClient {
@@ -141,46 +154,185 @@ object MemosClient {
         MemosResult(false, "探测失败：$lastError")
     }
 
-    suspend fun tryExpandXPost(rawText: String, translateToZh: Boolean = true): XPostResult? = withContext(Dispatchers.IO) {
+    suspend fun tryExpandXPost(
+        rawText: String,
+        translateToZh: Boolean = true,
+        unrollThread: Boolean = true
+    ): XPostResult? = withContext(Dispatchers.IO) {
         val regex = Regex("https?://(?:x\\.com|twitter\\.com)/([A-Za-z0-9_]+)/status/(\\d+)")
         val match = regex.find(rawText) ?: return@withContext null
         val user = match.groupValues[1]
         val statusId = match.groupValues[2]
+        val fallbackUrl = "https://x.com/$user/status/$statusId"
+
+        if (unrollThread) {
+            val threadPosts = fetchThreadPosts(statusId, user, translateToZh)
+            if (threadPosts != null && threadPosts.isNotEmpty()) {
+                val first = threadPosts.first()
+                val authorName = first.authorName
+                val authorHandle = first.authorHandle.ifBlank { user }
+                val rootUrl = first.url.ifBlank { fallbackUrl }
+                val allImages = threadPosts.flatMap { it.imageUrls }.distinct().take(8)
+                val mergedBody = threadPosts.map { it.text }.filter { it.isNotBlank() }.joinToString("\n\n")
+
+                if (mergedBody.isNotBlank() || allImages.isNotEmpty()) {
+                    val formatted = buildString {
+                        if (mergedBody.isNotBlank()) {
+                            append(mergedBody)
+                            append("\n\n")
+                        }
+                        if (authorName.isNotBlank()) {
+                            append("**$authorName** (@$authorHandle)\n")
+                        }
+                        append(rootUrl)
+                    }
+                    return@withContext XPostResult(formatted, allImages, threadPosts.size)
+                }
+            }
+        }
+
+        val single = fetchSingleTweet(user, statusId, translateToZh) ?: return@withContext null
+        if (single.text.isNotBlank() || single.imageUrls.isNotEmpty()) {
+            val formatted = buildString {
+                if (single.text.isNotBlank()) {
+                    append(single.text)
+                    append("\n\n")
+                }
+                if (single.authorName.isNotBlank()) {
+                    append("**${single.authorName}** (@${single.authorHandle.ifBlank { user }})\n")
+                }
+                append(single.url.ifBlank { fallbackUrl })
+            }
+            XPostResult(formatted, single.imageUrls, 1)
+        } else null
+    }
+
+    private suspend fun fetchThreadPosts(
+        statusId: String,
+        fallbackUser: String,
+        translateToZh: Boolean
+    ): List<ParsedTweet>? = coroutineScope {
+        val apiUrl = "https://api.fxtwitter.com/2/thread/$statusId"
+        val res = getJsonWithUa(apiUrl) ?: return@coroutineScope null
+        val json = runCatching { JSONObject(res) }.getOrNull() ?: return@coroutineScope null
+
+        val rawArray = json.optJSONArray("thread")
+            ?: json.optJSONArray("statuses")
+            ?: json.optJSONArray("results")
+            ?: return@coroutineScope null
+
+        if (rawArray.length() == 0) return@coroutineScope null
+
+        val parsed = mutableListOf<ParsedTweet>()
+        for (i in 0 until minOf(rawArray.length(), 25)) {
+            val item = rawArray.optJSONObject(i) ?: continue
+            val statusObj = item.optJSONObject("status")
+                ?: item.optJSONObject("tweet")
+                ?: item
+            parsed.add(parseTweetObject(statusObj, fallbackUser, translateToZh))
+        }
+
+        if (parsed.isEmpty()) return@coroutineScope null
+
+        if (translateToZh) {
+            val translatedList = parsed.map { post ->
+                async {
+                    if (post.id.isNotBlank() && post.text.isNotBlank() && !isMostlyChinese(post.text)) {
+                        val zh = fetchSingleTweet(post.authorHandle.ifBlank { fallbackUser }, post.id, true)
+                        if (zh != null && zh.text.isNotBlank()) {
+                            post.copy(text = zh.text)
+                        } else {
+                            post
+                        }
+                    } else {
+                        post
+                    }
+                }
+            }.awaitAll()
+            return@coroutineScope translatedList
+        }
+
+        parsed
+    }
+
+    private fun fetchSingleTweet(
+        user: String,
+        statusId: String,
+        translateToZh: Boolean
+    ): ParsedTweet? {
         val langSuffix = if (translateToZh) "/zh" else ""
         val apiUrl = "https://api.fxtwitter.com/$user/status/$statusId$langSuffix"
+        val body = getJsonWithUa(apiUrl) ?: return null
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val tweet = root.optJSONObject("tweet")
+            ?: root.optJSONObject("status")
+            ?: return null
+        return parseTweetObject(tweet, user, translateToZh)
+    }
 
-        runCatching {
+    private fun parseTweetObject(
+        tweet: JSONObject,
+        fallbackUser: String,
+        translateToZh: Boolean
+    ): ParsedTweet {
+        val id = tweet.optString("id").orEmpty()
+        val authorObj = tweet.optJSONObject("author")
+        val authorName = authorObj?.optString("name").orEmpty()
+        val authorHandle = authorObj?.optString("screen_name").orEmpty().ifBlank { fallbackUser }
+
+        val articleText = extractArticleText(tweet)
+        val translated = tweet.optJSONObject("translation")?.optString("text").orEmpty()
+        val original = tweet.optString("text").orEmpty()
+        val text = when {
+            articleText.isNotBlank() -> articleText
+            translateToZh && translated.isNotBlank() -> translated
+            else -> original
+        }
+
+        val url = tweet.optString("url").orEmpty()
+            .replace("https://twitter.com/", "https://x.com/")
+        val imageUrls = extractImageUrls(tweet)
+        return ParsedTweet(id, text, authorName, authorHandle, url, imageUrls)
+    }
+
+    private fun extractArticleText(tweet: JSONObject): String {
+        val article = tweet.optJSONObject("article") ?: return ""
+        val title = article.optString("title").orEmpty()
+        val blocks = article.optJSONObject("content")?.optJSONArray("blocks")
+        val sb = StringBuilder()
+        if (title.isNotBlank()) {
+            sb.append("## ").append(title)
+        }
+        if (blocks != null) {
+            for (i in 0 until blocks.length()) {
+                val blockText = blocks.optJSONObject(i)?.optString("text").orEmpty().trim()
+                if (blockText.isNotBlank()) {
+                    if (sb.isNotEmpty()) sb.append("\n\n")
+                    sb.append(blockText)
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun isMostlyChinese(text: String): Boolean {
+        val cjkCount = text.count { it in '\u4E00'..'\u9FFF' }
+        return cjkCount >= 6 && cjkCount * 3 >= text.length
+    }
+
+    private fun getJsonWithUa(apiUrl: String): String? {
+        return runCatching {
             val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8_000
-                readTimeout = 8_000
-                setRequestProperty("User-Agent", "ShareToMemos/1.5")
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", "ShareToMemos/1.6")
             }
             if (conn.responseCode in 200..299) {
-                val body = conn.inputStream.bufferedReader().use(BufferedReader::readText)
-                val tweet = JSONObject(body).optJSONObject("tweet") ?: return@runCatching null
-                val author = tweet.optJSONObject("author")?.optString("name").orEmpty()
-                val handle = tweet.optJSONObject("author")?.optString("screen_name").orEmpty()
-                val translated = tweet.optJSONObject("translation")?.optString("text").orEmpty()
-                val original = tweet.optString("text").orEmpty()
-                val text = if (translateToZh && translated.isNotBlank()) translated else original
-                val tweetUrl = "https://x.com/$user/status/$statusId"
-
-                val imageUrls = extractImageUrls(tweet)
-                if (text.isNotBlank() || imageUrls.isNotEmpty()) {
-                    val formatted = buildString {
-                        if (text.isNotBlank()) {
-                            append(text)
-                            append("\n\n")
-                        }
-                        if (author.isNotBlank()) {
-                            append("**$author** (@$handle)\n")
-                        }
-                        append(tweetUrl)
-                    }
-                    XPostResult(formatted, imageUrls)
-                } else null
-            } else null
+                conn.inputStream.bufferedReader().use(BufferedReader::readText)
+            } else {
+                null
+            }
         }.getOrNull()
     }
 
@@ -243,7 +395,7 @@ object MemosClient {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 15_000
-                setRequestProperty("User-Agent", "ShareToMemos/1.5")
+                setRequestProperty("User-Agent", "ShareToMemos/1.6")
             }
             if (conn.responseCode !in 200..299) return@runCatching null
             val mime = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifEmpty { "image/jpeg" }

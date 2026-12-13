@@ -63,6 +63,7 @@ fun MainConfigScreen(prefs: MemosPrefs) {
     var visibility by remember { mutableStateOf(prefs.defaultVisibility) }
     var apiProfile by remember { mutableStateOf(prefs.apiProfile) }
     var autoExpandXPost by remember { mutableStateOf(prefs.autoExpandXPost) }
+    var autoUnrollXThread by remember { mutableStateOf(prefs.autoUnrollXThread) }
     var autoTranslateXPost by remember { mutableStateOf(prefs.autoTranslateXPost) }
     var autoAttachXImages by remember { mutableStateOf(prefs.autoAttachXImages) }
     var quickNote by remember { mutableStateOf("") }
@@ -78,6 +79,7 @@ fun MainConfigScreen(prefs: MemosPrefs) {
         prefs.defaultVisibility = visibility
         prefs.apiProfile = apiProfile
         prefs.autoExpandXPost = autoExpandXPost
+        prefs.autoUnrollXThread = autoUnrollXThread
         prefs.autoTranslateXPost = autoTranslateXPost
         prefs.autoAttachXImages = autoAttachXImages
     }
@@ -139,6 +141,16 @@ fun MainConfigScreen(prefs: MemosPrefs) {
                 onCheckedChange = {
                     autoExpandXPost = it
                     prefs.autoExpandXPost = it
+                }
+            )
+
+            SettingSwitchRow(
+                title = "自动合并 X 连载 (Thread)",
+                subtitle = "遇到作者长串连载时自动按顺序合并为一条完整笔记",
+                checked = autoUnrollXThread,
+                onCheckedChange = {
+                    autoUnrollXThread = it
+                    prefs.autoUnrollXThread = it
                 }
             )
 
