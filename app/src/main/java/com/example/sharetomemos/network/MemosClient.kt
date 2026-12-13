@@ -274,13 +274,23 @@ object MemosClient {
         translateToZh: Boolean
     ): ParsedTweet? {
         val langSuffix = if (translateToZh) "/zh" else ""
-        val apiUrl = "https://api.fxtwitter.com/$user/status/$statusId$langSuffix"
-        val body = getJsonWithUa(apiUrl) ?: return null
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
-        val tweet = root.optJSONObject("tweet")
-            ?: root.optJSONObject("status")
-            ?: return null
-        return parseTweetObject(tweet, user, translateToZh)
+        val v1Url = "https://api.fxtwitter.com/$user/status/$statusId$langSuffix"
+        val v1Body = getJsonWithUa(v1Url)
+        val v1Tweet = v1Body?.let { b ->
+            runCatching { JSONObject(b) }.getOrNull()?.let { it.optJSONObject("tweet") ?: it.optJSONObject("status") }
+        }
+        if (v1Tweet != null) {
+            val parsedV1 = parseTweetObject(v1Tweet, user, translateToZh)
+            if (parsedV1.text.isNotBlank() || parsedV1.imageUrls.isNotEmpty()) {
+                return parsedV1
+            }
+        }
+        val v2Url = "https://api.fxtwitter.com/2/status/$statusId"
+        val v2Body = getJsonWithUa(v2Url) ?: return null
+        val v2Tweet = runCatching { JSONObject(v2Body) }.getOrNull()?.let {
+            it.optJSONObject("status") ?: it.optJSONObject("tweet")
+        } ?: return null
+        return parseTweetObject(v2Tweet, user, translateToZh)
     }
 
     private fun parseTweetObject(
@@ -295,7 +305,8 @@ object MemosClient {
 
         val articleText = extractArticleText(tweet)
         val translated = tweet.optJSONObject("translation")?.optString("text").orEmpty()
-        val original = tweet.optString("text").orEmpty()
+        val rawText = tweet.optJSONObject("raw_text")?.optString("text").orEmpty()
+        val original = tweet.optString("text").orEmpty().ifBlank { rawText }
         val text = when {
             articleText.isNotBlank() -> articleText
             translateToZh && translated.isNotBlank() -> translated
@@ -310,20 +321,36 @@ object MemosClient {
 
     private fun extractArticleText(tweet: JSONObject): String {
         val article = tweet.optJSONObject("article") ?: return ""
-        val title = article.optString("title").orEmpty()
+        val title = article.optString("title").orEmpty().trim()
         val blocks = article.optJSONObject("content")?.optJSONArray("blocks")
         val sb = StringBuilder()
         if (title.isNotBlank()) {
-            sb.append("## ").append(title)
+            sb.append("# ").append(title)
         }
+        var orderedIndex = 1
         if (blocks != null) {
             for (i in 0 until blocks.length()) {
-                val blockText = blocks.optJSONObject(i)?.optString("text").orEmpty().trim()
-                if (blockText.isNotBlank()) {
-                    if (sb.isNotEmpty()) sb.append("\n\n")
-                    sb.append(blockText)
+                val block = blocks.optJSONObject(i) ?: continue
+                val blockText = block.optString("text").trim()
+                if (blockText.isBlank()) continue
+                val type = block.optString("type")
+                if (type != "ordered-list-item") orderedIndex = 1
+                val formatted = when (type) {
+                    "header-one" -> "## $blockText"
+                    "header-two" -> "### $blockText"
+                    "header-three" -> "#### $blockText"
+                    "blockquote" -> "> $blockText"
+                    "unordered-list-item" -> "- $blockText"
+                    "ordered-list-item" -> "${orderedIndex++}. $blockText"
+                    else -> blockText
                 }
+                if (sb.isNotEmpty()) sb.append("\n\n")
+                sb.append(formatted)
             }
+        }
+        if (sb.isEmpty()) {
+            val preview = article.optString("preview_text").trim()
+            if (preview.isNotBlank()) sb.append(preview)
         }
         return sb.toString()
     }
@@ -334,6 +361,34 @@ object MemosClient {
     }
 
     private fun translateViaGoogle(text: String): String? {
+        val paragraphs = text.split("\n\n")
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+        for (p in paragraphs) {
+            if (current.isNotEmpty() && current.length + p.length + 2 > 1200) {
+                chunks.add(current.toString())
+                current.clear()
+            }
+            if (p.length > 1200) {
+                if (current.isNotEmpty()) {
+                    chunks.add(current.toString())
+                    current.clear()
+                }
+                p.chunked(1200).forEach { chunks.add(it) }
+            } else {
+                if (current.isNotEmpty()) current.append("\n\n")
+                current.append(p)
+            }
+        }
+        if (current.isNotEmpty()) chunks.add(current.toString())
+
+        val translatedParts = chunks.map { chunk ->
+            translateSingleChunk(chunk) ?: chunk
+        }
+        return translatedParts.joinToString("\n\n").takeIf { it.isNotBlank() }
+    }
+
+    private fun translateSingleChunk(text: String): String? {
         return runCatching {
             val encoded = URLEncoder.encode(text, "UTF-8")
             val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=$encoded"
@@ -366,8 +421,26 @@ object MemosClient {
     }
 
     private fun extractImageUrls(tweet: JSONObject): List<String> {
-        val media = tweet.optJSONObject("media") ?: return emptyList()
         val urls = mutableListOf<String>()
+        val article = tweet.optJSONObject("article")
+        if (article != null) {
+            val coverUrl = article.optJSONObject("cover_media")
+                ?.optJSONObject("media_info")
+                ?.optString("original_img_url")
+                .orEmpty()
+            if (coverUrl.isNotBlank()) urls.add(coverUrl)
+            val entities = article.optJSONArray("media_entities")
+            if (entities != null) {
+                for (i in 0 until entities.length()) {
+                    val imgUrl = entities.optJSONObject(i)
+                        ?.optJSONObject("media_info")
+                        ?.optString("original_img_url")
+                        .orEmpty()
+                    if (imgUrl.isNotBlank()) urls.add(imgUrl)
+                }
+            }
+        }
+        val media = tweet.optJSONObject("media") ?: return urls.distinct()
         val photos = media.optJSONArray("photos")
         if (photos != null) {
             for (i in 0 until photos.length()) {
