@@ -85,20 +85,23 @@ class ShareActivity : ComponentActivity() {
                     hasXLink = hasXLink,
                     autoExpandX = prefs.autoExpandXPost,
                     defaultAttachImages = prefs.autoAttachXImages,
+                    defaultInlineImages = prefs.inlineImagesInBody,
                     defaultTags = prefs.defaultTags,
                     onExpandX = { current ->
                         MemosClient.tryExpandXPost(
                             rawText = current,
                             translateToZh = prefs.autoTranslateXPost,
                             unrollThread = prefs.autoUnrollXThread,
-                            maxImages = prefs.maxAttachImages
+                            maxImages = prefs.maxAttachImages,
+                            inlineImages = prefs.inlineImagesInBody
                         )
                     },
-                    onSend = { content, imageUrls ->
+                    onSend = { content, imageUrls, inlineImages ->
                         val res = MemosClient.createMemo(
                             prefs = prefs,
                             content = content,
-                            imageUrls = imageUrls
+                            imageUrls = imageUrls,
+                            inlineImages = inlineImages
                         )
                         if (res.success) {
                             Toast.makeText(this, res.message, Toast.LENGTH_SHORT).show()
@@ -120,15 +123,17 @@ private fun ShareDialogOverlay(
     hasXLink: Boolean,
     autoExpandX: Boolean,
     defaultAttachImages: Boolean,
+    defaultInlineImages: Boolean,
     defaultTags: String,
     onExpandX: suspend (String) -> XPostResult?,
-    onSend: suspend (String, List<String>) -> String,
+    onSend: suspend (String, List<String>, Boolean) -> String,
     onCancel: () -> Unit
 ) {
     var content by remember { mutableStateOf(initialContent) }
     var imageUrls by remember { mutableStateOf<List<String>>(emptyList()) }
     var threadCount by remember { mutableIntStateOf(1) }
     var attachImages by remember { mutableStateOf(defaultAttachImages) }
+    var inlineImages by remember { mutableStateOf(defaultInlineImages) }
     var sending by remember { mutableStateOf(false) }
     var expanding by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -217,11 +222,20 @@ private fun ShareDialogOverlay(
                             onClick = { if (!sending) attachImages = !attachImages },
                             label = {
                                 Text(
-                                    if (attachImages) "附带 ${imageUrls.size} 张推文图片作为附件"
-                                    else "已检测到 ${imageUrls.size} 张图片（点击附带）"
+                                    if (attachImages) "附带 ${imageUrls.size} 张图片"
+                                    else "已检测到 ${imageUrls.size} 张图（点击附带）"
                                 )
                             }
                         )
+                        if (attachImages) {
+                            FilterChip(
+                                selected = inlineImages,
+                                onClick = { if (!sending) inlineImages = !inlineImages },
+                                label = {
+                                    Text(if (inlineImages) "插回原文位置" else "仅底部附件")
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -248,7 +262,7 @@ private fun ShareDialogOverlay(
                             errorMsg = null
                             scope.launch {
                                 val urlsToUpload = if (attachImages) imageUrls else emptyList()
-                                val msg = onSend(content.trim(), urlsToUpload)
+                                val msg = onSend(content.trim(), urlsToUpload, attachImages && inlineImages)
                                 sending = false
                                 errorMsg = msg
                             }

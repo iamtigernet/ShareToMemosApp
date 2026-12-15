@@ -1,5 +1,6 @@
 package com.example.sharetomemos.ui
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -38,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.sharetomemos.data.MemosApiProfile
 import com.example.sharetomemos.data.MemosPrefs
@@ -48,9 +50,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = MemosPrefs(this)
+        val versionLabel = runCatching {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+            "v${info.versionName} (Build $code)"
+        }.getOrDefault("v2.0")
+
         setContent {
             MaterialTheme {
-                MainConfigScreen(prefs = prefs)
+                MainConfigScreen(prefs = prefs, versionLabel = versionLabel)
             }
         }
     }
@@ -58,7 +66,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun MainConfigScreen(prefs: MemosPrefs) {
+fun MainConfigScreen(prefs: MemosPrefs, versionLabel: String) {
     var serverUrl by remember { mutableStateOf(prefs.serverUrl) }
     var accessToken by remember { mutableStateOf(prefs.accessToken) }
     var defaultTags by remember { mutableStateOf(prefs.defaultTags) }
@@ -68,6 +76,7 @@ fun MainConfigScreen(prefs: MemosPrefs) {
     var autoUnrollXThread by remember { mutableStateOf(prefs.autoUnrollXThread) }
     var autoTranslateXPost by remember { mutableStateOf(prefs.autoTranslateXPost) }
     var autoAttachXImages by remember { mutableStateOf(prefs.autoAttachXImages) }
+    var inlineImagesInBody by remember { mutableStateOf(prefs.inlineImagesInBody) }
     var maxAttachImagesText by remember { mutableStateOf(prefs.maxAttachImages.toString()) }
     var quickNote by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -85,11 +94,28 @@ fun MainConfigScreen(prefs: MemosPrefs) {
         prefs.autoUnrollXThread = autoUnrollXThread
         prefs.autoTranslateXPost = autoTranslateXPost
         prefs.autoAttachXImages = autoAttachXImages
+        prefs.inlineImagesInBody = inlineImagesInBody
         prefs.maxAttachImages = maxAttachImagesText.toIntOrNull()?.coerceIn(1, 30) ?: 4
     }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("Memos 速享设置") }) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Memos 速享设置")
+                        Text(
+                            text = versionLabel.substringBefore(" "),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+            )
+        },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         Column(
@@ -179,6 +205,16 @@ fun MainConfigScreen(prefs: MemosPrefs) {
             )
 
             if (autoAttachXImages) {
+                SettingSwitchRow(
+                    title = "图文混排（插回原文位置）",
+                    subtitle = "上传附件后自动替换正文中的 [[IMG_N]] 占位符为内嵌图片",
+                    checked = inlineImagesInBody,
+                    onCheckedChange = {
+                        inlineImagesInBody = it
+                        prefs.inlineImagesInBody = it
+                    }
+                )
+
                 OutlinedTextField(
                     value = maxAttachImagesText,
                     onValueChange = { input ->
@@ -278,7 +314,16 @@ fun MainConfigScreen(prefs: MemosPrefs) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.secondary
             )
-            Spacer(modifier = Modifier.height(24.dp))
+
+            Text(
+                text = "Memos 速享 $versionLabel",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp, bottom = 24.dp)
+            )
         }
     }
 }

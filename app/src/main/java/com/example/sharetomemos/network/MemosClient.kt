@@ -31,10 +31,20 @@ data class XPostResult(
 )
 
 private data class UploadedMedia(
+    val index: Int,
+    val filename: String,
     val name: String? = null,
     val legacyId: Long? = null,
     val isAttachmentApi: Boolean = true
-)
+) {
+    fun inlineMarkdownPath(): String? {
+        return when {
+            !name.isNullOrBlank() -> "/file/$name/$filename"
+            legacyId != null -> "/o/r/$legacyId/$filename"
+            else -> null
+        }
+    }
+}
 
 private data class ParsedTweet(
     val id: String,
@@ -42,16 +52,20 @@ private data class ParsedTweet(
     val authorName: String,
     val authorHandle: String,
     val url: String,
-    val imageUrls: List<String>
+    val imageUrls: List<String>,
+    val isArticle: Boolean = false
 )
 
 object MemosClient {
+
+    private val PLACEHOLDER_REGEX = Regex("\\[\\[IMG_(\\d+)]]")
 
     suspend fun createMemo(
         prefs: MemosPrefs,
         content: String,
         visibility: String = prefs.defaultVisibility,
-        imageUrls: List<String> = emptyList()
+        imageUrls: List<String> = emptyList(),
+        inlineImages: Boolean = prefs.inlineImagesInBody
     ): MemosResult = withContext(Dispatchers.IO) {
         val baseUrl = prefs.serverUrl.trim().trimEnd('/')
         val token = prefs.accessToken.trim()
@@ -73,7 +87,8 @@ object MemosClient {
                 emptyList()
             }
 
-            val bodyJson = buildRequestBody(endpoint, content, visibility, uploaded)
+            val finalContent = resolveImagePlaceholders(content, uploaded, inlineImages)
+            val bodyJson = buildRequestBody(endpoint, finalContent, visibility, uploaded)
             val attempt = sendJson("POST", "$baseUrl$endpoint", token, bodyJson, useBearer = true)
 
             if (attempt.first in 200..299) {
@@ -82,7 +97,7 @@ object MemosClient {
                 }
                 val attachNote = if (uploaded.isNotEmpty()) {
                     linkAttachmentsIfNeeded(baseUrl, token, endpoint, attempt.second, uploaded)
-                    "（含 ${uploaded.size} 张图片附件）"
+                    if (inlineImages) "（含 ${uploaded.size} 张图文混排附件）" else "（含 ${uploaded.size} 张图片附件）"
                 } else if (imageUrls.isNotEmpty()) {
                     "（图片附件上传失败，仅保存文字）"
                 } else {
@@ -116,6 +131,26 @@ object MemosClient {
         }
 
         MemosResult(false, "所有 API 版本均未匹配：$lastError")
+    }
+
+    private fun resolveImagePlaceholders(
+        rawContent: String,
+        uploaded: List<UploadedMedia>,
+        inlineImages: Boolean
+    ): String {
+        val byIndex = uploaded.associateBy { it.index }
+        val replaced = PLACEHOLDER_REGEX.replace(rawContent) { match ->
+            val idx = match.groupValues[1].toIntOrNull()
+            if (inlineImages && idx != null) {
+                val path = byIndex[idx]?.inlineMarkdownPath()
+                if (path != null) "![image]($path)" else ""
+            } else {
+                ""
+            }
+        }
+        return replaced
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
     }
 
     suspend fun testConnection(prefs: MemosPrefs): MemosResult = withContext(Dispatchers.IO) {
@@ -158,25 +193,56 @@ object MemosClient {
         rawText: String,
         translateToZh: Boolean = true,
         unrollThread: Boolean = true,
-        maxImages: Int = 4
+        maxImages: Int = 4,
+        inlineImages: Boolean = true
     ): XPostResult? = withContext(Dispatchers.IO) {
         val regex = Regex("https?://(?:x\\.com|twitter\\.com)/([A-Za-z0-9_]+)/status/(\\d+)")
         val match = regex.find(rawText) ?: return@withContext null
         val user = match.groupValues[1]
         val statusId = match.groupValues[2]
         val fallbackUrl = "https://x.com/$user/status/$statusId"
+        val limit = maxImages.coerceIn(1, 30)
 
         if (unrollThread) {
-            val threadPosts = fetchThreadPosts(statusId, user, translateToZh)
+            val threadPosts = fetchThreadPosts(statusId, user, translateToZh, inlineImages)
             if (threadPosts != null && threadPosts.isNotEmpty()) {
                 val first = threadPosts.first()
                 val authorName = first.authorName
                 val authorHandle = first.authorHandle.ifBlank { user }
                 val rootUrl = first.url.ifBlank { fallbackUrl }
-                val allImages = threadPosts.flatMap { it.imageUrls }.distinct().take(maxImages.coerceIn(1, 30))
-                val mergedBody = threadPosts.map { it.text }.filter { it.isNotBlank() }.joinToString("\n\n")
 
-                if (mergedBody.isNotBlank() || allImages.isNotEmpty()) {
+                val collectedImages = mutableListOf<String>()
+                val mergedSegments = mutableListOf<String>()
+
+                for (post in threadPosts) {
+                    if (post.isArticle) {
+                        val remapped = remapArticlePlaceholders(post.text, post.imageUrls, collectedImages, limit, inlineImages)
+                        if (remapped.isNotBlank()) mergedSegments.add(remapped)
+                    } else {
+                        val segBuilder = StringBuilder()
+                        if (post.text.isNotBlank()) segBuilder.append(post.text)
+                        val addedIndices = mutableListOf<Int>()
+                        for (url in post.imageUrls) {
+                            val existing = collectedImages.indexOf(url)
+                            if (existing >= 0) {
+                                addedIndices.add(existing + 1)
+                            } else if (collectedImages.size < limit) {
+                                collectedImages.add(url)
+                                addedIndices.add(collectedImages.size)
+                            }
+                        }
+                        if (inlineImages && addedIndices.isNotEmpty()) {
+                            for (idx in addedIndices) {
+                                if (segBuilder.isNotEmpty()) segBuilder.append("\n\n")
+                                segBuilder.append("[[IMG_$idx]]")
+                            }
+                        }
+                        if (segBuilder.isNotEmpty()) mergedSegments.add(segBuilder.toString())
+                    }
+                }
+
+                val mergedBody = mergedSegments.joinToString("\n\n")
+                if (mergedBody.isNotBlank() || collectedImages.isNotEmpty()) {
                     val formatted = buildString {
                         if (mergedBody.isNotBlank()) {
                             append(mergedBody)
@@ -187,22 +253,45 @@ object MemosClient {
                         }
                         append(rootUrl)
                     }
-                    return@withContext XPostResult(formatted, allImages, threadPosts.size)
+                    return@withContext XPostResult(formatted, collectedImages, threadPosts.size)
                 }
             }
         }
 
-        var single = fetchSingleTweet(user, statusId, translateToZh) ?: return@withContext null
+        var single = fetchSingleTweet(user, statusId, translateToZh, inlineImages) ?: return@withContext null
         if (translateToZh && single.text.isNotBlank() && !isMostlyChinese(single.text)) {
-            val fallback = translateViaGoogle(single.text)
+            val fallback = translatePreservingPlaceholders(single.text)
             if (!fallback.isNullOrBlank()) {
                 single = single.copy(text = fallback)
             }
         }
-        if (single.text.isNotBlank() || single.imageUrls.isNotEmpty()) {
+
+        val collectedImages = mutableListOf<String>()
+        val bodyText = if (single.isArticle) {
+            remapArticlePlaceholders(single.text, single.imageUrls, collectedImages, limit, inlineImages)
+        } else {
+            val sb = StringBuilder()
+            if (single.text.isNotBlank()) sb.append(single.text)
+            val added = mutableListOf<Int>()
+            for (url in single.imageUrls) {
+                if (collectedImages.size < limit && url !in collectedImages) {
+                    collectedImages.add(url)
+                    added.add(collectedImages.size)
+                }
+            }
+            if (inlineImages && added.isNotEmpty()) {
+                for (idx in added) {
+                    if (sb.isNotEmpty()) sb.append("\n\n")
+                    sb.append("[[IMG_$idx]]")
+                }
+            }
+            sb.toString()
+        }
+
+        if (bodyText.isNotBlank() || collectedImages.isNotEmpty()) {
             val formatted = buildString {
-                if (single.text.isNotBlank()) {
-                    append(single.text)
+                if (bodyText.isNotBlank()) {
+                    append(bodyText)
                     append("\n\n")
                 }
                 if (single.authorName.isNotBlank()) {
@@ -210,14 +299,41 @@ object MemosClient {
                 }
                 append(single.url.ifBlank { fallbackUrl })
             }
-            XPostResult(formatted, single.imageUrls.take(maxImages.coerceIn(1, 30)), 1)
+            XPostResult(formatted, collectedImages, 1)
         } else null
+    }
+
+    private fun remapArticlePlaceholders(
+        articleText: String,
+        articleImages: List<String>,
+        globalImages: MutableList<String>,
+        limit: Int,
+        inlineImages: Boolean
+    ): String {
+        val localToGlobal = mutableMapOf<Int, Int>()
+        articleImages.forEachIndexed { idx, url ->
+            val localId = idx + 1
+            val existing = globalImages.indexOf(url)
+            if (existing >= 0) {
+                localToGlobal[localId] = existing + 1
+            } else if (globalImages.size < limit) {
+                globalImages.add(url)
+                localToGlobal[localId] = globalImages.size
+            }
+        }
+        val replaced = PLACEHOLDER_REGEX.replace(articleText) { m ->
+            val localId = m.groupValues[1].toIntOrNull()
+            val globalId = if (localId != null) localToGlobal[localId] else null
+            if (inlineImages && globalId != null) "[[IMG_$globalId]]" else ""
+        }
+        return replaced.replace(Regex("\\n{3,}"), "\n\n").trim()
     }
 
     private suspend fun fetchThreadPosts(
         statusId: String,
         fallbackUser: String,
-        translateToZh: Boolean
+        translateToZh: Boolean,
+        inlineImages: Boolean
     ): List<ParsedTweet>? = coroutineScope {
         val apiUrl = "https://api.fxtwitter.com/2/thread/$statusId"
         val res = getJsonWithUa(apiUrl) ?: return@coroutineScope null
@@ -236,7 +352,7 @@ object MemosClient {
             val statusObj = item.optJSONObject("status")
                 ?: item.optJSONObject("tweet")
                 ?: item
-            parsed.add(parseTweetObject(statusObj, fallbackUser, translateToZh))
+            parsed.add(parseTweetObject(statusObj, fallbackUser, translateToZh, inlineImages))
         }
 
         if (parsed.isEmpty()) return@coroutineScope null
@@ -246,12 +362,12 @@ object MemosClient {
                 async {
                     if (post.text.isNotBlank() && !isMostlyChinese(post.text)) {
                         val handle = post.authorHandle.ifBlank { fallbackUser }
-                        var candidate = if (post.id.isNotBlank()) {
-                            fetchSingleTweet(handle, post.id, true)?.text
-                                ?: fetchSingleTweet(handle, post.id, true)?.text
+                        var candidate = if (!post.isArticle && post.id.isNotBlank()) {
+                            fetchSingleTweet(handle, post.id, true, inlineImages)?.text
+                                ?: fetchSingleTweet(handle, post.id, true, inlineImages)?.text
                         } else null
                         if (candidate.isNullOrBlank() || !isMostlyChinese(candidate)) {
-                            val fallback = translateViaGoogle(post.text)
+                            val fallback = translatePreservingPlaceholders(post.text)
                             if (!fallback.isNullOrBlank()) {
                                 candidate = fallback
                             }
@@ -271,7 +387,8 @@ object MemosClient {
     private fun fetchSingleTweet(
         user: String,
         statusId: String,
-        translateToZh: Boolean
+        translateToZh: Boolean,
+        inlineImages: Boolean
     ): ParsedTweet? {
         val langSuffix = if (translateToZh) "/zh" else ""
         val v1Url = "https://api.fxtwitter.com/$user/status/$statusId$langSuffix"
@@ -280,7 +397,7 @@ object MemosClient {
             runCatching { JSONObject(b) }.getOrNull()?.let { it.optJSONObject("tweet") ?: it.optJSONObject("status") }
         }
         if (v1Tweet != null) {
-            val parsedV1 = parseTweetObject(v1Tweet, user, translateToZh)
+            val parsedV1 = parseTweetObject(v1Tweet, user, translateToZh, inlineImages)
             if (parsedV1.text.isNotBlank() || parsedV1.imageUrls.isNotEmpty()) {
                 return parsedV1
             }
@@ -290,51 +407,133 @@ object MemosClient {
         val v2Tweet = runCatching { JSONObject(v2Body) }.getOrNull()?.let {
             it.optJSONObject("status") ?: it.optJSONObject("tweet")
         } ?: return null
-        return parseTweetObject(v2Tweet, user, translateToZh)
+        return parseTweetObject(v2Tweet, user, translateToZh, inlineImages)
     }
 
     private fun parseTweetObject(
         tweet: JSONObject,
         fallbackUser: String,
-        translateToZh: Boolean
+        translateToZh: Boolean,
+        inlineImages: Boolean
     ): ParsedTweet {
         val id = tweet.optString("id").orEmpty()
         val authorObj = tweet.optJSONObject("author")
         val authorName = authorObj?.optString("name").orEmpty()
         val authorHandle = authorObj?.optString("screen_name").orEmpty().ifBlank { fallbackUser }
+        val url = tweet.optString("url").orEmpty()
+            .replace("https://twitter.com/", "https://x.com/")
 
-        val articleText = extractArticleText(tweet)
+        val articleObj = tweet.optJSONObject("article")
+        if (articleObj != null) {
+            val (articleText, articleImages) = extractArticleWithInlineImages(articleObj, inlineImages)
+            if (articleText.isNotBlank() || articleImages.isNotEmpty()) {
+                return ParsedTweet(id, articleText, authorName, authorHandle, url, articleImages, isArticle = true)
+            }
+        }
+
         val translated = tweet.optJSONObject("translation")?.optString("text").orEmpty()
         val rawText = tweet.optJSONObject("raw_text")?.optString("text").orEmpty()
         val original = tweet.optString("text").orEmpty().ifBlank { rawText }
-        val text = when {
-            articleText.isNotBlank() -> articleText
-            translateToZh && translated.isNotBlank() -> translated
-            else -> original
-        }
-
-        val url = tweet.optString("url").orEmpty()
-            .replace("https://twitter.com/", "https://x.com/")
-        val imageUrls = extractImageUrls(tweet)
-        return ParsedTweet(id, text, authorName, authorHandle, url, imageUrls)
+        val text = if (translateToZh && translated.isNotBlank()) translated else original
+        val imageUrls = extractStandardMediaUrls(tweet)
+        return ParsedTweet(id, text, authorName, authorHandle, url, imageUrls, isArticle = false)
     }
 
-    private fun extractArticleText(tweet: JSONObject): String {
-        val article = tweet.optJSONObject("article") ?: return ""
-        val title = article.optString("title").orEmpty().trim()
-        val blocks = article.optJSONObject("content")?.optJSONArray("blocks")
+    private fun extractArticleWithInlineImages(
+        article: JSONObject,
+        inlineImages: Boolean
+    ): Pair<String, List<String>> {
+        val images = mutableListOf<String>()
+        fun registerImage(url: String): Int {
+            val existing = images.indexOf(url)
+            return if (existing >= 0) {
+                existing + 1
+            } else {
+                images.add(url)
+                images.size
+            }
+        }
+
+        // Build mediaId -> original_img_url map from media_entities
+        val mediaIdToUrl = mutableMapOf<String, String>()
+        val mediaEntities = article.optJSONArray("media_entities")
+        if (mediaEntities != null) {
+            for (i in 0 until mediaEntities.length()) {
+                val entry = mediaEntities.optJSONObject(i) ?: continue
+                val mediaId = entry.optString("media_id").ifBlank { entry.optString("id") }
+                val imgUrl = entry.optJSONObject("media_info")?.optString("original_img_url").orEmpty()
+                if (mediaId.isNotBlank() && imgUrl.isNotBlank()) {
+                    mediaIdToUrl[mediaId] = imgUrl
+                }
+            }
+        }
+
+        // Build entityKey -> list of image URLs from content.entityMap
+        val contentObj = article.optJSONObject("content")
+        val entityKeyToUrls = mutableMapOf<String, List<String>>()
+        val entityMapAny = contentObj?.opt("entityMap")
+        if (entityMapAny is JSONArray) {
+            for (i in 0 until entityMapAny.length()) {
+                val item = entityMapAny.optJSONObject(i) ?: continue
+                val key = item.optString("key")
+                val value = item.optJSONObject("value") ?: continue
+                val urls = extractUrlsFromEntityValue(value, mediaIdToUrl)
+                if (key.isNotBlank() && urls.isNotEmpty()) entityKeyToUrls[key] = urls
+            }
+        } else if (entityMapAny is JSONObject) {
+            val keys = entityMapAny.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = entityMapAny.optJSONObject(key) ?: continue
+                val urls = extractUrlsFromEntityValue(value, mediaIdToUrl)
+                if (urls.isNotEmpty()) entityKeyToUrls[key] = urls
+            }
+        }
+
         val sb = StringBuilder()
+        val title = article.optString("title").orEmpty().trim()
         if (title.isNotBlank()) {
             sb.append("# ").append(title)
         }
+
+        val coverUrl = article.optJSONObject("cover_media")
+            ?.optJSONObject("media_info")
+            ?.optString("original_img_url")
+            .orEmpty()
+        if (coverUrl.isNotBlank()) {
+            val idx = registerImage(coverUrl)
+            if (inlineImages) {
+                if (sb.isNotEmpty()) sb.append("\n\n")
+                sb.append("[[IMG_$idx]]")
+            }
+        }
+
+        val blocks = contentObj?.optJSONArray("blocks")
         var orderedIndex = 1
         if (blocks != null) {
             for (i in 0 until blocks.length()) {
                 val block = blocks.optJSONObject(i) ?: continue
-                val blockText = block.optString("text").trim()
-                if (blockText.isBlank()) continue
                 val type = block.optString("type")
                 if (type != "ordered-list-item") orderedIndex = 1
+
+                // Check atomic / entityRanges for inline media
+                val ranges = block.optJSONArray("entityRanges")
+                if (ranges != null) {
+                    for (r in 0 until ranges.length()) {
+                        val key = ranges.optJSONObject(r)?.opt("key")?.toString().orEmpty()
+                        val urls = entityKeyToUrls[key].orEmpty()
+                        for (u in urls) {
+                            val idx = registerImage(u)
+                            if (inlineImages) {
+                                if (sb.isNotEmpty()) sb.append("\n\n")
+                                sb.append("[[IMG_$idx]]")
+                            }
+                        }
+                    }
+                }
+
+                val blockText = block.optString("text").trim()
+                if (blockText.isBlank()) continue
                 val formatted = when (type) {
                     "header-one" -> "## $blockText"
                     "header-two" -> "### $blockText"
@@ -348,16 +547,80 @@ object MemosClient {
                 sb.append(formatted)
             }
         }
+
+        // Register any remaining media_entities not referenced by entityMap
+        for ((_, imgUrl) in mediaIdToUrl) {
+            if (imgUrl !in images) {
+                val idx = registerImage(imgUrl)
+                if (inlineImages) {
+                    if (sb.isNotEmpty()) sb.append("\n\n")
+                    sb.append("[[IMG_$idx]]")
+                }
+            }
+        }
+
         if (sb.isEmpty()) {
             val preview = article.optString("preview_text").trim()
             if (preview.isNotBlank()) sb.append(preview)
         }
-        return sb.toString()
+        return sb.toString() to images
+    }
+
+    private fun extractUrlsFromEntityValue(
+        value: JSONObject,
+        mediaIdToUrl: Map<String, String>
+    ): List<String> {
+        val urls = mutableListOf<String>()
+        val data = value.optJSONObject("data") ?: return urls
+        val mediaItems = data.optJSONArray("mediaItems")
+        if (mediaItems != null) {
+            for (i in 0 until mediaItems.length()) {
+                val item = mediaItems.optJSONObject(i) ?: continue
+                val mid = item.optString("mediaId").ifBlank { item.optString("media_id") }
+                val mapped = mediaIdToUrl[mid]
+                if (!mapped.isNullOrBlank()) urls.add(mapped)
+            }
+        }
+        val directId = data.optString("mediaId").ifBlank { data.optString("media_id") }
+        if (directId.isNotBlank()) {
+            mediaIdToUrl[directId]?.let { if (it !in urls) urls.add(it) }
+        }
+        val directUrl = data.optString("url")
+        if (directUrl.startsWith("https://pbs.twimg.com/") && directUrl !in urls) {
+            urls.add(directUrl)
+        }
+        return urls
     }
 
     private fun isMostlyChinese(text: String): Boolean {
-        val cjkCount = text.count { it in '\u4E00'..'\u9FFF' }
-        return cjkCount >= 6 && cjkCount * 3 >= text.length
+        val cleaned = PLACEHOLDER_REGEX.replace(text, "")
+        val cjkCount = cleaned.count { it in '\u4E00'..'\u9FFF' }
+        return cjkCount >= 6 && cjkCount * 3 >= cleaned.length
+    }
+
+    private fun translatePreservingPlaceholders(text: String): String? {
+        val paragraphs = text.split("\n\n")
+        val out = mutableListOf<String>()
+        val textBuffer = mutableListOf<String>()
+
+        fun flushBuffer() {
+            if (textBuffer.isEmpty()) return
+            val joined = textBuffer.joinToString("\n\n")
+            textBuffer.clear()
+            val translated = translateViaGoogle(joined) ?: joined
+            out.add(translated)
+        }
+
+        for (p in paragraphs) {
+            if (PLACEHOLDER_REGEX.matches(p.trim())) {
+                flushBuffer()
+                out.add(p.trim())
+            } else {
+                textBuffer.add(p)
+            }
+        }
+        flushBuffer()
+        return out.joinToString("\n\n").takeIf { it.isNotBlank() }
     }
 
     private fun translateViaGoogle(text: String): String? {
@@ -410,7 +673,7 @@ object MemosClient {
                 requestMethod = "GET"
                 connectTimeout = 8_000
                 readTimeout = 10_000
-                setRequestProperty("User-Agent", "ShareToMemos/1.6")
+                setRequestProperty("User-Agent", "ShareToMemos/2.0")
             }
             if (conn.responseCode in 200..299) {
                 conn.inputStream.bufferedReader().use(BufferedReader::readText)
@@ -420,27 +683,9 @@ object MemosClient {
         }.getOrNull()
     }
 
-    private fun extractImageUrls(tweet: JSONObject): List<String> {
+    private fun extractStandardMediaUrls(tweet: JSONObject): List<String> {
         val urls = mutableListOf<String>()
-        val article = tweet.optJSONObject("article")
-        if (article != null) {
-            val coverUrl = article.optJSONObject("cover_media")
-                ?.optJSONObject("media_info")
-                ?.optString("original_img_url")
-                .orEmpty()
-            if (coverUrl.isNotBlank()) urls.add(coverUrl)
-            val entities = article.optJSONArray("media_entities")
-            if (entities != null) {
-                for (i in 0 until entities.length()) {
-                    val imgUrl = entities.optJSONObject(i)
-                        ?.optJSONObject("media_info")
-                        ?.optString("original_img_url")
-                        .orEmpty()
-                    if (imgUrl.isNotBlank()) urls.add(imgUrl)
-                }
-            }
-        }
-        val media = tweet.optJSONObject("media") ?: return urls.distinct()
+        val media = tweet.optJSONObject("media") ?: return urls
         val photos = media.optJSONArray("photos")
         if (photos != null) {
             for (i in 0 until photos.length()) {
@@ -470,19 +715,20 @@ object MemosClient {
         imageUrls: List<String>
     ): List<UploadedMedia> {
         val results = mutableListOf<UploadedMedia>()
-        imageUrls.forEachIndexed { index, url ->
+        imageUrls.forEachIndexed { i, url ->
+            val imgIndex = i + 1
             val downloaded = downloadBytes(url) ?: return@forEachIndexed
             val (bytes, mimeType) = downloaded
             val ext = if (mimeType.contains("png")) "png" else "jpg"
-            val filename = "x_image_${index + 1}.$ext"
+            val filename = "x_image_$imgIndex.$ext"
 
             val uploaded = when (endpoint) {
-                "/api/memos" -> uploadJsonAttachment("$baseUrl/api/attachments", token, filename, mimeType, bytes, isAttachmentApi = true)
+                "/api/memos" -> uploadJsonAttachment("$baseUrl/api/attachments", token, imgIndex, filename, mimeType, bytes, isAttachmentApi = true)
                 "/api/v1/memos" -> {
-                    uploadJsonAttachment("$baseUrl/api/v1/attachments", token, filename, mimeType, bytes, isAttachmentApi = true)
-                        ?: uploadJsonAttachment("$baseUrl/api/v1/resources", token, filename, mimeType, bytes, isAttachmentApi = false)
+                    uploadJsonAttachment("$baseUrl/api/v1/attachments", token, imgIndex, filename, mimeType, bytes, isAttachmentApi = true)
+                        ?: uploadJsonAttachment("$baseUrl/api/v1/resources", token, imgIndex, filename, mimeType, bytes, isAttachmentApi = false)
                 }
-                else -> uploadLegacyResourceBlob("$baseUrl/api/v1/resource/blob", token, filename, mimeType, bytes)
+                else -> uploadLegacyResourceBlob("$baseUrl/api/v1/resource/blob", token, imgIndex, filename, mimeType, bytes)
             }
             if (uploaded != null) {
                 results.add(uploaded)
@@ -497,7 +743,7 @@ object MemosClient {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 15_000
-                setRequestProperty("User-Agent", "ShareToMemos/1.6")
+                setRequestProperty("User-Agent", "ShareToMemos/2.0")
             }
             if (conn.responseCode !in 200..299) return@runCatching null
             val mime = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifEmpty { "image/jpeg" }
@@ -520,6 +766,7 @@ object MemosClient {
     private fun uploadJsonAttachment(
         urlStr: String,
         token: String,
+        index: Int,
         filename: String,
         mimeType: String,
         bytes: ByteArray,
@@ -534,12 +781,16 @@ object MemosClient {
         if (res.first !in 200..299) return null
         val json = runCatching { JSONObject(res.second) }.getOrNull() ?: return null
         val name = json.optString("name").takeIf { it.isNotBlank() }
-        return if (name != null) UploadedMedia(name = name, isAttachmentApi = isAttachmentApi) else null
+        val returnedFilename = json.optString("filename").takeIf { it.isNotBlank() } ?: filename
+        return if (name != null) {
+            UploadedMedia(index = index, filename = returnedFilename, name = name, isAttachmentApi = isAttachmentApi)
+        } else null
     }
 
     private fun uploadLegacyResourceBlob(
         urlStr: String,
         token: String,
+        index: Int,
         filename: String,
         mimeType: String,
         bytes: ByteArray
@@ -565,7 +816,7 @@ object MemosClient {
             if (conn.responseCode !in 200..299) return@runCatching null
             val body = conn.inputStream.bufferedReader().use(BufferedReader::readText)
             val id = JSONObject(body).optLong("id", -1L)
-            if (id > 0) UploadedMedia(legacyId = id, isAttachmentApi = false) else null
+            if (id > 0) UploadedMedia(index = index, filename = filename, legacyId = id, isAttachmentApi = false) else null
         }.getOrNull()
     }
 

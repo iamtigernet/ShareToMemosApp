@@ -44,6 +44,10 @@ class MemosPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_ATTACH_IMAGES, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_ATTACH_IMAGES, value).apply()
 
+    var inlineImagesInBody: Boolean
+        get() = prefs.getBoolean(KEY_INLINE_IMAGES, true)
+        set(value) = prefs.edit().putBoolean(KEY_INLINE_IMAGES, value).apply()
+
     var maxAttachImages: Int
         get() = prefs.getInt(KEY_MAX_ATTACH_IMAGES, 4).coerceIn(1, 30)
         set(value) = prefs.edit().putInt(KEY_MAX_ATTACH_IMAGES, value.coerceIn(1, 30)).apply()
@@ -75,6 +79,7 @@ class MemosPrefs(context: Context) {
         private const val KEY_AUTO_UNROLL_THREAD = "auto_unroll_x_thread"
         private const val KEY_AUTO_TRANSLATE_X = "auto_translate_x_post"
         private const val KEY_AUTO_ATTACH_IMAGES = "auto_attach_x_images"
+        private const val KEY_INLINE_IMAGES = "inline_images_in_body"
         private const val KEY_MAX_ATTACH_IMAGES = "max_attach_images"
     }
 }
